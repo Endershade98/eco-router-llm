@@ -9,6 +9,9 @@ description = "Enterprise intelligent LLM routing system"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.14,<2",
+    "fastapi>=0.115,<1",
+    "pydantic>=2.10,<3",
+    "uvicorn>=0.34,<1",
     "opentelemetry-api>=1.30,<2",
     "psycopg[binary,pool]>=3.2,<4",
     "sqlalchemy>=2.0,<3",

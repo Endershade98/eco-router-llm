@@ -1,8 +1,10 @@
 import asyncio
+import json
 import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,6 +12,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
@@ -55,6 +58,7 @@ from eco_router.infrastructure.persistence.postgres import (
     PostgresAttemptLedger,
     postgres_pool,
 )
+from eco_router.interfaces.api.app import create_demo_app
 
 pytestmark = pytest.mark.integration
 
@@ -348,3 +352,48 @@ def test_mock_rejection_routes_to_fallback_and_persists_cost(
                 ]
 
     asyncio.run(exercise())
+
+
+def test_http_inference_and_usage_are_isolated_by_tenant(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ECOROUTER_DATABASE_URL", database_url)
+    secrets = {"alpha": "a" * 43, "beta": "b" * 43}
+    monkeypatch.setenv(
+        "ECOROUTER_API_KEY_VERIFIERS",
+        json.dumps(
+            {
+                key_id: {
+                    "tenant_id": key_id,
+                    "sha256": sha256(secret.encode()).hexdigest(),
+                    "scopes": ["inference:write", "usage:read"],
+                }
+                for key_id, secret in secrets.items()
+            }
+        ),
+    )
+    alpha_key = {"X-API-Key": f"alpha.{secrets['alpha']}"}
+    beta_key = {"X-API-Key": f"beta.{secrets['beta']}"}
+    start = datetime.now(UTC) - timedelta(minutes=1)
+    window = {
+        "start": start.isoformat(),
+        "end": (start + timedelta(minutes=2)).isoformat(),
+    }
+
+    with TestClient(create_demo_app()) as client:
+        inference = client.post(
+            "/v1/inference", json={"prompt": "test request"}, headers=alpha_key
+        )
+        assert inference.status_code == 200
+        assert inference.json()["model_id"] == "fallback"
+
+        alpha_usage = client.get("/v1/usage", params=window, headers=alpha_key)
+        beta_usage = client.get("/v1/usage", params=window, headers=beta_key)
+
+    assert alpha_usage.status_code == beta_usage.status_code == 200
+    assert alpha_usage.json()["attempts"] == 2
+    assert Decimal(alpha_usage.json()["known_cost_usd"]) == Decimal(
+        inference.json()["known_cost_usd"]
+    )
+    assert beta_usage.json()["attempts"] == 0
+    assert Decimal(beta_usage.json()["known_cost_usd"]) == Decimal(0)

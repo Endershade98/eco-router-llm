@@ -6,7 +6,7 @@ and accounts for usage across retries and fallback.
 
 The current implementation includes domain routing and accounting, application
 orchestration, a deterministic mock provider and a PostgreSQL attempt ledger.
-The next increment connects these components to the API.
+FastAPI exposes authenticated inference and tenant-scoped usage.
 
 ## Run the checks
 
@@ -46,3 +46,5 @@ directly, so the shell can remain unactivated.
 
 Start with the [architecture overview](docs/architecture/overview.md) and the
 [verification guide](docs/testing/verification.md).
+
+See the [FastAPI demo guide](docs/api/demo.md) for authenticated inference and usage endpoints.
