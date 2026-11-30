@@ -312,19 +312,76 @@ def test_known_usage_releases_unused_reservation_for_fallback() -> None:
     assert result.accounting.counterfactual_savings == usd("-0.001")
 
 
-def test_mvp_allows_at_most_two_provider_calls_across_retry_and_fallback() -> None:
-    # Supply a third outcome so a third dispatch produces an explicit assertion
-    # failure, rather than failing because the scripted outcomes ran out.
+def test_demo_dispatches_at_most_two_of_three_eligible_models() -> None:
+    request = build_request()
+    third = replace(
+        request.catalog.models[1], model_id="third", pricing=pricing("third")
+    )
+    request = replace(
+        request,
+        catalog=replace(request.catalog, models=(*request.catalog.models, third)),
+        token_bounds=(
+            *request.token_bounds,
+            CandidateTokenBounds("third", TokenUsage(1_000, 500)),
+        ),
+        bindings=(*request.bindings, ModelBinding("third", "provider-c")),
+    )
     rejection = ProviderOutcome(ProviderOutcomeKind.TRANSIENT_REJECTED)
     provider = ScriptedProvider((rejection, rejection, success()))
     ledger = RecordingLedger(provider.events)
 
-    result = run_inference(build_request(), provider, ledger)
+    result = run_inference(request, provider, ledger)
 
-    dispatched_models = [call.binding.model_id for call in provider.calls]
-    assert len(dispatched_models) == 2, dispatched_models
+    assert [candidate.model_id for candidate in result.routing.ranked] == [
+        "primary",
+        "fallback",
+        "third",
+    ]
+    assert [call.binding.model_id for call in provider.calls] == ["primary", "fallback"]
+    assert [binding.model_id for _, binding in provider.availability_checks] == [
+        "primary",
+        "fallback",
+    ]
     assert result.status is ExecutionStatus.ATTEMPTS_EXHAUSTED
     assert len(ledger.intents) == len(ledger.finalizations) == 2
+
+
+def test_demo_rejection_cannot_dispatch_fallback_over_remaining_budget() -> None:
+    request = build_request()
+    primary_bound = replace(request.token_bounds[0], maximum_usage=TokenUsage(999, 500))
+    request = replace(
+        request,
+        limits=replace(request.limits, max_tokens=1_499),
+        token_bounds=(primary_bound, request.token_bounds[1]),
+    )
+    rejection = ProviderOutcome(ProviderOutcomeKind.TRANSIENT_REJECTED)
+    provider = ScriptedProvider((rejection, success()))
+    ledger = RecordingLedger(provider.events)
+
+    result = run_inference(request, provider, ledger)
+
+    assert result.status is ExecutionStatus.BUDGET_EXCEEDED
+    assert [call.binding.model_id for call in provider.calls] == ["primary"]
+    assert len(ledger.intents) == len(ledger.finalizations) == 1
+
+
+def test_demo_rejection_cannot_dispatch_fallback_after_deadline(monkeypatch) -> None:
+    class DeadlineLedger(RecordingLedger):
+        async def finalize(self, finalization: AttemptFinalization) -> None:
+            await super().finalize(finalization)
+            loop = asyncio.get_running_loop()
+            expired_time = loop.time() + 60.0
+            monkeypatch.setattr(loop, "time", lambda: expired_time)
+
+    rejection = ProviderOutcome(ProviderOutcomeKind.TRANSIENT_REJECTED)
+    provider = ScriptedProvider((rejection, success()))
+    ledger = DeadlineLedger(provider.events)
+
+    result = run_inference(build_request(), provider, ledger)
+
+    assert result.status is ExecutionStatus.DEADLINE_EXCEEDED
+    assert [call.binding.model_id for call in provider.calls] == ["primary"]
+    assert len(ledger.intents) == len(ledger.finalizations) == 1
 
 
 @pytest.mark.parametrize(
@@ -366,6 +423,16 @@ def test_provider_usage_above_candidate_bound_is_rejected() -> None:
         run_inference(build_request(), provider, ledger)
 
     assert len(provider.calls) == 1
+    (intent,) = ledger.intents
+    (finalization,) = ledger.finalizations
+    assert finalization.dispatched
+    assert finalization.outcome is ProviderOutcomeKind.PERMANENT_FAILURE
+    assert finalization.attempt.attempt_id == intent.attempt_id
+    assert finalization.attempt.status is AttemptStatus.FAILED
+    assert finalization.attempt.pricing == intent.pricing == pricing("primary")
+    assert finalization.attempt.source is UsageSource.SIMULATED
+    assert finalization.attempt.usage == TokenUsage(999, 501)
+    assert finalization.attempt.cost == usd("0.004002")
 
 
 def test_request_rejects_baseline_for_another_task_class() -> None:
@@ -391,3 +458,40 @@ def test_request_requires_exactly_one_binding_per_catalog_model(
 
     with pytest.raises(InvalidExecutionPlan):
         replace(request, bindings=bindings)
+
+
+def test_cancellation_during_dispatch_does_not_start_fallback() -> None:
+    async def exercise() -> None:
+        started = asyncio.Event()
+
+        class BlockingProvider(ScriptedProvider):
+            async def generate(self, call: ProviderCall) -> ProviderOutcome:
+                self.calls.append(call)
+                started.set()
+                await asyncio.Future()
+                raise AssertionError("blocked provider unexpectedly resumed")
+
+        provider = BlockingProvider(())
+        ledger = RecordingLedger(provider.events)
+        request = build_request()
+        request = replace(
+            request,
+            limits=replace(
+                request.limits, deadline=asyncio.get_running_loop().time() + 60
+            ),
+        )
+        route = RouteInference(provider, ledger, CircuitBreaker())
+        task = asyncio.create_task(route.execute(request))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        (call,) = provider.calls
+        (intent,) = ledger.intents
+        assert call.binding.model_id == "primary"
+        assert intent.attempt_id == call.attempt_id
+
+    asyncio.run(exercise())

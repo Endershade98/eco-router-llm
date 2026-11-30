@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from uuid import uuid4
 
@@ -114,13 +114,15 @@ class RouteInference:
             if model.pricing is not None
         }
         budget_blocked = False
+        is_demo = request.context.mode is ExecutionMode.SIMULATED
 
         for candidate in routing.ranked:
             remaining_calls = _MAX_PROVIDER_CALLS - execution.provider_calls
             if remaining_calls == 0:
                 break
 
-            for _ in range(remaining_calls):
+            candidate_calls = 1 if is_demo else remaining_calls
+            for _ in range(candidate_calls):
                 if loop.time() >= request.limits.deadline:
                     return self._result(
                         request, routing, execution, ExecutionStatus.DEADLINE_EXCEEDED
@@ -146,11 +148,6 @@ class RouteInference:
                 ):
                     return self._result(
                         request, routing, execution, ExecutionStatus.BUDGET_EXCEEDED
-                    )
-
-                if _exceeds_bound(outcome.usage, candidate.maximum_usage):
-                    raise ProviderContractError(
-                        "provider usage exceeded the candidate token bound"
                     )
 
                 if loop.time() >= request.limits.deadline:
@@ -246,6 +243,21 @@ class RouteInference:
             attempt = self._accounted_attempt(
                 request.context.mode, intent, pricing, outcome
             )
+            if _exceeds_bound(outcome.usage, candidate.maximum_usage):
+                provider_fault = True
+                failed_attempt = replace(attempt, status=AttemptStatus.FAILED)
+                await self._finalize(
+                    request,
+                    AttemptFinalization(
+                        request.context,
+                        failed_attempt,
+                        ProviderOutcomeKind.PERMANENT_FAILURE,
+                        True,
+                    ),
+                )
+                raise ProviderContractError(
+                    "provider usage exceeded the candidate token bound"
+                )
             await self._finalize(
                 request,
                 AttemptFinalization(request.context, attempt, outcome.kind, True),
