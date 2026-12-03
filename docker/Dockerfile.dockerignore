@@ -1,0 +1,17 @@
+**
+!requirements.txt
+!requirements-dev.txt
+!pyproject.toml
+!Makefile
+!alembic.ini
+!migrations/
+!migrations/**
+!make/
+!make/**
+!src/
+!src/**
+!tests/
+!tests/**
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/
